@@ -17,13 +17,19 @@ pub struct Editing {
 }
 
 impl App {
+    pub(crate) fn panel_text_size(&self) -> f64 {
+        if let (Some(c), Some((page, item))) = (self.cur, self.selected_texts().into_iter().next()) {
+            if let Some(text) = self.docs[c].items[page][item].as_text() {
+                return text.size;
+            }
+        }
+        self.default_text_size(self.page_size_pt(self.current_page_index()).0)
+    }
+
     /// Свойства нового текста (авторазмер — доля ширины страницы, как в версии на Python).
     pub(crate) fn text_props(&self, page_w: f64) -> Text {
         let s = &self.settings;
-        let mut size = s.f64("text_size", 12.0);
-        if s.bool("text_size_auto", true) {
-            size = (page_w * s.f64("auto_size_pct", 2.0) / 100.0 * 2.0).round() / 2.0;
-        }
+        let size = self.default_text_size(page_w);
         let font = text::resolve_family(&self.fonts, &s.str("text_font", "Minion Pro")).to_string();
         Text {
             x: 0.0,
@@ -39,6 +45,14 @@ impl App {
             align: s.str("text_align", "left"),
             blocks: vec![Block::default()],
             formulas: Default::default(),
+        }
+    }
+
+    fn default_text_size(&self, page_width: f64) -> f64 {
+        if self.settings.bool("text_size_auto", true) {
+            page_text_size(page_width, self.settings.f64("auto_size_pct", 2.0))
+        } else {
+            self.settings.f64("text_size", 12.0)
         }
     }
 
@@ -164,21 +178,11 @@ impl App {
         match width {
             Some(w) => t.w = w,
             None => {
-                // сначала шире, если не влезает — меньше кегль, потом сдвиг влево
-                let full = pw - 2.0 * margin;
+                // Длинный текст переносится по строкам, сохраняя выбранный размер шрифта.
+                let full = (pw - 2.0 * margin).max(12.0);
                 t.w = full;
-                let mut need = self.text_layout(&t).ideal_width + 1.0;
-                while need > full && t.size > 5.0 {
-                    t.size = (t.size * full / need * 2.0).round() / 2.0 - 0.5;
-                    need = self.text_layout(&t).ideal_width + 1.0;
-                }
-                let avail = pw - x - margin;
-                if need > avail {
-                    t.x = margin.max(pw - margin - need);
-                }
-                t.w = (pw - t.x - margin).max(need).min(full);
-                let ideal = self.text_layout(&t).ideal_width + 1.0;
-                t.w = t.w.min(ideal).max(12.0);
+                t.w = (self.text_layout(&t).ideal_width + 1.0).clamp(12.0, full);
+                t.x = x.clamp(margin, (pw - margin - t.w).max(margin));
             }
         }
         t.h = self.text_layout(&t).height;
@@ -197,7 +201,7 @@ impl App {
             .unwrap_or((595.0, 842.0))
     }
 
-    pub(crate) fn start_edit(&mut self, page: usize, idx: usize, _select_all: bool) {
+    pub(crate) fn start_edit(&mut self, page: usize, idx: usize, select_all: bool) {
         let Some(c) = self.cur else { return };
         let Some(t) = self.docs[c].items.get(page).and_then(|v| v.get(idx)).and_then(|i| i.as_text()) else { return };
         let plain = t.plain();
@@ -206,6 +210,16 @@ impl App {
         let src = self.docs[c].src.clone();
         self.editing = Some(Editing { page, idx, before, src, pending_range: None });
         self.begin_editor(plain);
+        if select_all {
+            self.select_editor_text();
+        }
+    }
+
+    pub(crate) fn select_editor_text(&self) {
+        let w = self.win();
+        w.set_edit_anchor(0);
+        w.set_edit_cursor(w.get_edit_text().as_str().len() as i32);
+        w.set_edit_cursor_gen(w.get_edit_cursor_gen() + 1);
     }
 
     fn begin_editor(&mut self, s: String) {
@@ -318,10 +332,14 @@ impl App {
                 "bold" => t.bold = val == "1",
                 "italic" => t.italic = val == "1",
                 "align" => t.align = val.to_string(),
-                "fit" => t.size = (pw * pct / 100.0 * 2.0).round() / 2.0,
+                "fit" => t.size = page_text_size(pw, pct),
                 _ => {}
             }
         }
         self.push_overlay();
     }
+}
+
+fn page_text_size(page_width: f64, percent: f64) -> f64 {
+    ((page_width * percent / 50.0).round() / 2.0).clamp(2.0, 400.0)
 }

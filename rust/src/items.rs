@@ -472,10 +472,8 @@ impl Item {
     pub fn handles(&self) -> Vec<(&'static str, P)> {
         let (w, h) = self.size();
         if self.is_text() {
-            // углы — масштаб текста целиком, бока — ширина строки
+            // Нижние углы меняют масштаб, боковые ручки — ширину строки.
             return vec![
-                ("tl", p(0.0, 0.0)),
-                ("tr", p(w, 0.0)),
                 ("r", p(w, h / 2.0)),
                 ("br", p(w, h)),
                 ("bl", p(0.0, h)),
@@ -502,7 +500,7 @@ impl Item {
             let (w0, h0) = (t0.w.max(1.0), t0.h.max(1.0));
             let nw = if handle.contains('l') { w0 - l.x } else { l.x };
             let nh = if handle.starts_with('t') { h0 - l.y } else { l.y };
-            let k = (nw / w0).max(nh / h0).clamp(0.05, 40.0);
+            let k = ((nw * w0 + nh * h0) / (w0 * w0 + h0 * h0)).clamp(0.05, 40.0);
             let k = if t0.size * k < 2.0 { 2.0 / t0.size } else { k };
             let mut t = t0.clone();
             t.size = (t0.size * k * 10.0).round() / 10.0;

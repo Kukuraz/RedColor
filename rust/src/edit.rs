@@ -16,8 +16,8 @@ pub enum Drag {
     Ink { page: usize, pts: Vec<(f64, f64)> },
     Erase { page: usize, started: bool },
     Shape { page: usize, start: P, cur: P, shift: bool },
-    Move { page: usize, last: P, moved: bool, click_edit: Option<usize> },
-    Resize { page: usize, idx: usize, start: Item, handle: &'static str },
+    Move { page: usize, last: P, moved: bool },
+    Resize { page: usize, idx: usize, start: Item, handle: &'static str, offset: P },
     Band { page: usize, start: P, cur: P },
 }
 
@@ -152,13 +152,19 @@ impl App {
         let k = d.sel[0].1;
         let it = d.items.get(page)?.get(k)?;
         let hs = HANDLE_PX / self.zoom() * 1.1;
-        for (name, hp) in it.handles() {
+        it.handles().into_iter().filter_map(|(name, hp)| {
             let hp = it.map(hp);
-            if (q.x - hp.x).abs() <= hs && (q.y - hp.y).abs() <= hs {
-                return Some((k, name));
-            }
-        }
-        None
+            let distance = (q.x - hp.x).hypot(q.y - hp.y);
+            (distance <= hs).then_some((name, distance))
+        }).min_by(|(_, a), (_, b)| a.total_cmp(b)).map(|(name, _)| (k, name))
+    }
+
+    fn begin_resize(&mut self, page: usize, idx: usize, handle: &'static str, q: P) {
+        let start = self.docs[self.cur.unwrap()].items[page][idx].clone();
+        let local_handle = start.handles().into_iter().find(|(name, _)| *name == handle).unwrap().1;
+        let anchor = start.map(local_handle);
+        self.checkpoint();
+        self.drag = Some(Drag::Resize { page, idx, start, handle, offset: p(q.x - anchor.x, q.y - anchor.y) });
     }
 
     /// События мыши на холсте (координаты содержимого).
@@ -237,16 +243,14 @@ impl App {
             if let Some((page, q)) = self.page_at(x, y, true) {
                 if let Some((idx, handle)) = self.handle_at(page, q) {
                     if self.docs[self.cur.unwrap()].items[page][idx].is_text() {
-                        let start = self.docs[self.cur.unwrap()].items[page][idx].clone();
-                        self.checkpoint();
-                        self.drag = Some(Drag::Resize { page, idx, start, handle });
+                        self.begin_resize(page, idx, handle, q);
                         return;
                     }
                 }
                 if let Some(k) = self.text_hit(page, q) {
                     let d = self.doc().unwrap();
                     d.sel = vec![(page, k)];
-                    self.drag = Some(Drag::Move { page, last: q, moved: false, click_edit: Some(k) });
+                    self.drag = Some(Drag::Move { page, last: q, moved: false });
                     self.push_overlay();
                     return;
                 }
@@ -261,9 +265,7 @@ impl App {
                 return;
             };
             if let Some((idx, handle)) = self.handle_at(page, q) {
-                let start = self.docs[self.cur.unwrap()].items[page][idx].clone();
-                self.checkpoint();
-                self.drag = Some(Drag::Resize { page, idx, start, handle });
+                self.begin_resize(page, idx, handle, q);
                 return;
             }
             match self.hit_item(page, q) {
@@ -279,7 +281,7 @@ impl App {
                         d.sel = vec![(page, k)];
                     }
                     d.sel.retain(|s| s.0 == page);
-                    self.drag = Some(Drag::Move { page, last: q, moved: false, click_edit: None });
+                    self.drag = Some(Drag::Move { page, last: q, moved: false });
                 }
                 None => {
                     if let Some(d) = self.doc() {
@@ -351,12 +353,12 @@ impl App {
                 let q = self.clamp_in_page(page, self.to_page(page, x, y));
                 Drag::Shape { page, start, cur: q, shift }
             }
-            Drag::Move { page, last, moved, click_edit } => {
+            Drag::Move { page, last, moved } => {
                 let q = self.to_page(page, x, y);
                 let (dx, dy) = (q.x - last.x, q.y - last.y);
                 if !moved && (dx.abs() + dy.abs()) * z < 2.0 {
                     // дрожание руки при щелчке — ещё не перемещение
-                    self.drag = Some(Drag::Move { page, last, moved, click_edit });
+                    self.drag = Some(Drag::Move { page, last, moved });
                     return;
                 }
                 if !moved {
@@ -368,15 +370,15 @@ impl App {
                         it.translate(dx, dy);
                     }
                 }
-                Drag::Move { page, last: q, moved: true, click_edit }
+                Drag::Move { page, last: q, moved: true }
             }
-            Drag::Resize { page, idx, start, handle } => {
+            Drag::Resize { page, idx, start, handle, offset } => {
                 let q = self.to_page(page, x, y);
                 let d = self.doc().unwrap();
                 if let Some(it) = d.items.get_mut(page).and_then(|v| v.get_mut(idx)) {
-                    it.drag_handle(&start, handle, q, shift);
+                    it.drag_handle(&start, handle, p(q.x - offset.x, q.y - offset.y), shift);
                 }
-                Drag::Resize { page, idx, start, handle }
+                Drag::Resize { page, idx, start, handle, offset }
             }
             Drag::Band { page, start, .. } => Drag::Band { page, start, cur: self.to_page(page, x, y) },
         };
@@ -399,13 +401,7 @@ impl App {
             }
             Drag::Erase { .. } => {}
             Drag::Shape { page, start, cur, shift } => self.finish_shape(page, start, cur, shift),
-            Drag::Move { page, moved, click_edit, .. } => {
-                // щелчок по тексту инструментом «Текст» — правка
-                if let (false, Some(k), "text") = (moved, click_edit, self.tool.as_str()) {
-                    self.start_edit(page, k, false);
-                    return;
-                }
-            }
+            Drag::Move { .. } => {}
             Drag::Resize { .. } => {}
             Drag::Band { page, start, cur } => {
                 let (x0, x1) = (start.x.min(cur.x), start.x.max(cur.x));
@@ -586,6 +582,18 @@ impl App {
     }
 
     pub(crate) fn select_all(&mut self) {
+        if self.editing.is_some() {
+            self.select_editor_text();
+            return;
+        }
+        if let Some(c) = self.cur {
+            if let [(page, idx)] = self.docs[c].sel.as_slice() {
+                if self.docs[c].items.get(*page).and_then(|items| items.get(*idx)).is_some_and(Item::is_text) {
+                    self.start_edit(*page, *idx, true);
+                    return;
+                }
+            }
+        }
         let vh = self.win().get_view_h();
         let Some(d) = self.doc() else { return };
         let pg = d.current_page(vh);
@@ -729,7 +737,7 @@ impl App {
                         color: color(it.color()),
                     });
                 }
-                if d.sel.contains(&(i, k)) {
+                if editing != Some((i, k)) && d.sel.contains(&(i, k)) {
                     let (x, y, _, _) = page_view(i);
                     let m = it.margin() + 1.5 / z;
                     let (iw, ih) = it.size();
@@ -784,6 +792,7 @@ impl App {
         w.set_formulas(ModelRc::new(VecModel::from(fviews)));
         w.set_images(ModelRc::new(VecModel::from(images)));
         self.position_editor();
+        self.sync_size_field();
         w.set_prims(ModelRc::new(VecModel::from(prims)));
         w.set_labels(ModelRc::new(VecModel::from(labels)));
         w.set_sels(ModelRc::new(VecModel::from(sels)));

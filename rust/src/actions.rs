@@ -51,7 +51,7 @@ impl App {
         }
         let props = TextProps {
             font: font.into(),
-            size: fmt_num(s.f64("text_size", 12.0)).into(),
+            size: fmt_num(self.panel_text_size()).into(),
             color: color(&s.str("text_color", "#ff0000")),
             bold: s.bool("text_bold", false),
             italic: s.bool("text_italic", false),
@@ -95,6 +95,10 @@ impl App {
 
     /// Изменение формата текста из панели (пока — настройки для нового текста).
     pub(crate) fn format(&mut self, key: &str, val: &str) {
+        if key == "size-step" {
+            self.size_step(if val == "1" { 1 } else { -1 });
+            return;
+        }
         let s = &mut self.settings;
         match key {
             "font" => s.set("text_font", json!(val)),
@@ -120,6 +124,8 @@ impl App {
         self.push_text_props();
         if matches!(key, "font" | "size" | "color" | "bold" | "italic" | "align" | "fit") {
             self.format_selected_texts(key, val);
+        } else if key == "auto" && val == "1" {
+            self.format_selected_texts("fit", val);
         }
         if key == "color" {
             // цвет — также для выделенных фигур и рисунков
@@ -129,13 +135,25 @@ impl App {
 
     pub(crate) fn size_step(&mut self, d: i32) {
         let sizes = [6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 16.0, 18.0, 20.0, 24.0, 28.0, 32.0, 36.0, 48.0, 60.0, 72.0];
-        let cur = self.settings.f64("text_size", 12.0);
+        let cur = self.panel_text_size();
         let next = if d > 0 {
-            sizes.iter().copied().find(|&s| s > cur + 0.01).unwrap_or(72.0)
+            sizes.iter().copied().find(|&s| s > cur + 0.01).unwrap_or((cur + 1.0).min(400.0))
         } else {
-            sizes.iter().rev().copied().find(|&s| s < cur - 0.01).unwrap_or(6.0)
+            sizes.iter().rev().copied().find(|&s| s < cur - 0.01).unwrap_or((cur - 1.0).max(1.0))
         };
-        self.format("size", &next.to_string());
+        if (next - cur).abs() > 0.01 {
+            self.format("size", &next.to_string());
+        }
+    }
+
+    pub(crate) fn sync_size_field(&self) {
+        let w = self.win();
+        let mut props = w.get_text_props();
+        let size = fmt_num(self.panel_text_size());
+        if props.size.as_str() != size {
+            props.size = size.into();
+            w.set_text_props(props);
+        }
     }
 
     pub(crate) fn refresh_blanks(&mut self) {

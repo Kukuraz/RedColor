@@ -176,6 +176,7 @@ impl App {
                     // so the vector formula layer is visible immediately.
                     self.finish_edit();
                 } else {
+                    w.set_edit_anchor(cursor as i32);
                     w.set_edit_cursor(cursor as i32);
                     w.set_edit_cursor_gen(w.get_edit_cursor_gen() + 1);
                 }

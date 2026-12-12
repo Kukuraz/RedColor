@@ -66,6 +66,7 @@ struct Doc {
     view_y: f32,
     view_x: f32,
     modified: bool,
+    last_active: std::time::Instant,
     src: Rc<Vec<u8>>,
     items: Vec<Vec<items::Item>>,
     undo: Vec<docops::Snap>,
@@ -272,6 +273,7 @@ impl App {
                         view_y: 0.0,
                         view_x: 0.0,
                         modified: false,
+                        last_active: std::time::Instant::now(),
                     };
                     d.relayout();
                     self.docs.push(d);
@@ -285,14 +287,22 @@ impl App {
         if let Some(i) = last {
             let fresh = !self.docs[i].modified && self.docs[i].undo.is_empty();
             self.activate(Some(i));
+            self.go_to_page(0);
             // красные «1» в комментариях бланков — сразу при открытии (с отменой)
             if fresh && self.settings.bool("auto_remove_ones", true) {
                 self.clean_ones_current(true);
             }
+            self.close_overflow_tabs();
         }
     }
 
     fn activate(&mut self, i: Option<usize>) {
+        let i = i.filter(|&i| i < self.docs.len());
+        if self.cur == i {
+            return;
+        }
+        self.finish_edit();
+        self.drag = None;
         // Не удерживать декодированные изображения закрытых или неактивных вкладок.
         if self.cur != i {
             self.image_cache.borrow_mut().clear();
@@ -302,21 +312,30 @@ impl App {
             // запоминаем прокрутку уходящей вкладки и освобождаем её картинки
             let w = self.win();
             if let Some(d) = self.docs.get_mut(c) {
-                d.view_y = -w.get_view_y() / 1.0;
+                d.view_y = -w.get_view_y();
                 d.view_x = -w.get_view_x();
+                d.last_active = std::time::Instant::now();
                 for p in d.pages.iter_mut() {
                     p.img = None;
                 }
             }
         }
-        self.cur = i.filter(|&i| i < self.docs.len());
+        self.cur = i;
         self.refresh_tabs();
-        self.apply_fit();
+        let saved_view = self.cur.map(|c| {
+            let d = &self.docs[c];
+            (d.view_x, d.view_y, d.zoom)
+        });
         self.push_layout();
-        if let Some(d) = self.cur.and_then(|c| self.docs.get(c)) {
+        if let (Some(c), Some((x, y, zoom))) = (self.cur, saved_view) {
             let w = self.win();
-            w.set_view_y(-d.view_y);
-            w.set_view_x(-d.view_x);
+            w.set_view_x(-x);
+            w.set_view_y(-y);
+            self.apply_fit();
+            let d = &self.docs[c];
+            let ratio = d.zoom / zoom;
+            w.set_view_x(-(x * ratio).min((d.content_w - w.get_view_w()).max(0.0)));
+            w.set_view_y(-(y * ratio).min((d.content_h - w.get_view_h()).max(0.0)));
         }
         self.update_render();
     }
@@ -517,18 +536,61 @@ impl App {
         if i >= self.docs.len() {
             return;
         }
+        if self.cur == Some(i) {
+            self.finish_edit();
+        }
         if !self.ask_save(i) {
             return;
         }
+        self.remove_tab(i);
+    }
+
+    fn remove_tab(&mut self, i: usize) {
+        let current = self.cur;
         let d = self.docs.remove(i);
         self.render.close(d.key);
-        if self.docs.is_empty() {
+        if current == Some(i) {
+            self.cur = None;
+            self.drag = None;
             self.image_cache.borrow_mut().clear();
             self.formula_imgs.borrow_mut().clear();
+            let next = (!self.docs.is_empty()).then(|| i.min(self.docs.len() - 1));
+            self.activate(next);
+            if next.is_none() {
+                self.refresh_tabs();
+                self.push_layout();
+            }
+        } else {
+            self.cur = current.map(|index| if index > i { index - 1 } else { index });
+            self.refresh_tabs();
         }
-        let next = if self.docs.is_empty() { None } else { Some(i.min(self.docs.len() - 1)) };
-        self.cur = None;
-        self.activate(next);
+    }
+
+    fn close_idle_tabs(&mut self) {
+        for i in (0..self.docs.len()).rev() {
+            let d = &self.docs[i];
+            if self.cur != Some(i) && !d.modified && d.last_active.elapsed() >= std::time::Duration::from_secs(600) {
+                self.remove_tab(i);
+            }
+        }
+    }
+
+    fn close_overflow_tabs(&mut self) {
+        if !self.settings.bool("close_overflow_tabs", false) {
+            return;
+        }
+        let capacity = self.win().get_tab_capacity() as usize;
+        if capacity == 0 {
+            return;
+        }
+        while self.docs.len() > capacity {
+            let oldest = self.docs.iter().enumerate()
+                .filter(|(i, doc)| self.cur != Some(*i) && !doc.modified && doc.path.is_some())
+                .min_by_key(|(_, doc)| doc.last_active)
+                .map(|(i, _)| i);
+            let Some(i) = oldest else { break };
+            self.remove_tab(i);
+        }
     }
 
     fn open_dialog(&mut self) {
@@ -550,6 +612,7 @@ impl App {
 
     /// Перед выходом: вопрос о несохранённых документах, запоминание окна.
     fn can_quit(&mut self) -> bool {
+        self.finish_edit();
         for i in 0..self.docs.len() {
             if self.docs[i].modified {
                 self.activate(Some(i));
@@ -766,6 +829,97 @@ impl App {
     }
 }
 
+fn connect_wheel_zoom(win: &AppWindow) {
+    use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::{MouseScrollDelta, WindowEvent}};
+
+    let weak = win.as_weak();
+    let mut control = false;
+    let mut cursor = None;
+    win.window().on_winit_window_event(move |window, event| {
+        match event {
+            WindowEvent::ModifiersChanged(modifiers) => control = modifiers.state().control_key(),
+            WindowEvent::CursorMoved { position, .. } => cursor = Some(*position),
+            WindowEvent::CursorLeft { .. } => cursor = None,
+            WindowEvent::Focused(false) => {
+                cursor = None;
+                control = false;
+            }
+            WindowEvent::MouseWheel { delta, .. } if control => {
+                let (Some(w), Some(position)) = (weak.upgrade(), cursor) else { return EventResult::Propagate };
+                let scale = window.scale_factor() as f64;
+                let x = (position.x / scale) as f32 - w.get_view_left();
+                let y = (position.y / scale) as f32 - w.get_view_top();
+                if w.get_current_tab() < 0 || w.get_org_visible() || w.get_dialog() != "" || w.get_menu_visible()
+                    || x < 0.0 || y < 0.0 || x >= w.get_view_w() || y >= w.get_view_h() {
+                    return EventResult::Propagate;
+                }
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, lines) => *lines * 120.0,
+                    MouseScrollDelta::PixelDelta(pixels) => (pixels.y / scale) as f32,
+                };
+                if dy != 0.0 {
+                    w.invoke_wheel_zoom(dy, x - w.get_view_x(), y - w.get_view_y());
+                    return EventResult::PreventDefault;
+                }
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    });
+}
+
+fn restore_minimized(window: &slint::winit_030::winit::window::Window) {
+    if window.is_minimized() != Some(true) {
+        return;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use std::ffi::c_void;
+
+        const WPF_RESTORETOMAXIMIZED: u32 = 0x0002;
+        const SW_SHOWMAXIMIZED: i32 = 3;
+        const SW_RESTORE: i32 = 9;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct WindowPlacement {
+            length: u32,
+            flags: u32,
+            show_cmd: u32,
+            min_position: [i32; 2],
+            max_position: [i32; 2],
+            normal_position: [i32; 4],
+        }
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetWindowPlacement(hwnd: *mut c_void, placement: *mut WindowPlacement) -> i32;
+            fn ShowWindow(hwnd: *mut c_void, cmd_show: i32) -> i32;
+        }
+
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(handle) = handle.as_raw()
+        {
+            let hwnd = handle.hwnd.get() as *mut c_void;
+            let mut placement = WindowPlacement {
+                length: std::mem::size_of::<WindowPlacement>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: hwnd принадлежит живому окну текущего UI-потока, placement повторяет ABI Win32.
+            unsafe {
+                let was_maximized = GetWindowPlacement(hwnd, &mut placement) != 0
+                    && placement.flags & WPF_RESTORETOMAXIMIZED != 0;
+                ShowWindow(hwnd, if was_maximized { SW_SHOWMAXIMIZED } else { SW_RESTORE });
+            }
+            return;
+        }
+    }
+
+    window.set_minimized(false);
+}
+
 fn main() {
     let files: Vec<PathBuf> = std::env::args().skip(1).filter(|a| !a.starts_with('-')).map(PathBuf::from).collect();
     // уже запущен — передаём файлы ему
@@ -855,7 +1009,17 @@ fn main() {
         with_app(|a| a.activate(Some(i as usize)));
     });
     win.on_tab_close(|i| {
-        with_app(|a| a.close_doc(i as usize));
+        if i < 0 { return; }
+        let key = with_app(|a| a.docs.get(i as usize).map(|d| d.key)).flatten();
+        if let Some(key) = key {
+            slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+                with_app(|a| {
+                    if let Some(index) = a.docs.iter().position(|d| d.key == key) {
+                        a.close_doc(index);
+                    }
+                });
+            });
+        }
     });
     win.on_show_home(|| {
         with_app(|a| a.activate(None));
@@ -912,21 +1076,28 @@ fn main() {
     instance::listen(|paths| {
         let _ = slint::invoke_from_event_loop(move || {
             with_app(|a| {
-                a.open_paths(paths);
+                use slint::winit_030::WinitWindowAccessor;
                 let w = a.win();
-                w.window().set_minimized(false);
-                w.show().ok();
+                let _ = w.window().with_winit_window(|window| {
+                    restore_minimized(window);
+                    window.focus_window();
+                });
+                a.open_paths(paths);
             });
         });
     });
 
     if !files.is_empty() {
-        slint::Timer::single_shot(std::time::Duration::from_millis(10), move || {
+        slint::Timer::single_shot(std::time::Duration::from_millis(75), move || {
             with_app(|a| a.open_paths(files));
         });
     }
-    // развернуть уже показанное окно (до показа OpenGL-окно игнорирует это)
     win.show().expect("show");
+    connect_wheel_zoom(&win);
+    let idle_tabs = slint::Timer::default();
+    idle_tabs.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(5), || {
+        with_app(App::close_idle_tabs);
+    });
     let maximized = app.borrow().settings.bool("maximized", true);
     let weak = win.as_weak();
     slint::Timer::single_shot(std::time::Duration::from_millis(30), move || {

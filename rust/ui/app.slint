@@ -112,12 +112,15 @@ component Tab inherits Rectangle {
     callback activate();
     callback close();
     height: 32px;
-    width: min(max(txt.preferred-width + 48px, 120px), 260px);
     border-radius: 6px;
     background: selected ? Theme.panel2 : (ta.has-hover ? Theme.hover : transparent);
     border-width: selected ? 1px : 0px;
     border-color: Theme.border;
-    ta := TouchArea { clicked => { root.activate(); } }
+    ta := TouchArea {
+        width: parent.width - 30px;
+        height: parent.height;
+        clicked => { root.activate(); }
+    }
     HorizontalLayout {
         padding-left: 10px;
         padding-right: 4px;
@@ -130,7 +133,7 @@ component Tab inherits Rectangle {
             font-size: 13px;
         }
         Rectangle {
-            width: 22px;
+            width: 26px;
             border-radius: 4px;
             background: cta.has-hover ? Theme.press : transparent;
             Image { source: @image-url("icons/close.svg"); width: 12px; height: 12px; colorize: Theme.text2; }
@@ -214,10 +217,71 @@ component HomePage inherits Rectangle {
     }
 }
 
+component PageScrollbar inherits Rectangle {
+    in property <length> content-height;
+    in property <length> scroll-position;
+    callback scroll-to(length);
+    callback drag-started();
+    private property <length> scroll-range: max(0px, root.content-height - root.height);
+    private property <length> thumb-travel: root.height - thumb.height;
+    function scroll-thumb(mouse-y: length) {
+        root.scroll-to(clamp((mouse-y - drag.grab-y) / max(1px, root.thumb-travel), 0, 1) * root.scroll-range);
+    }
+
+    width: 14px;
+    background: Theme.canvas;
+
+    Rectangle {
+        width: 4px;
+        height: parent.height;
+        x: (parent.width - self.width) / 2;
+        border-radius: 2px;
+        background: Theme.border;
+        visible: root.scroll-range > 0px;
+    }
+
+    thumb := Rectangle {
+        width: 8px;
+        x: (parent.width - self.width) / 2;
+        height: min(root.height, max(24px, root.height * root.height / max(1px, root.content-height)));
+        y: root.thumb-travel * clamp(root.scroll-position / max(1px, root.scroll-range), 0, 1);
+        border-radius: 4px;
+        background: drag.pressed ? Theme.accent : (drag.has-hover ? Theme.text2 : Theme.text3);
+        visible: root.scroll-range > 0px;
+    }
+
+    drag := TouchArea {
+        property <length> grab-y;
+        enabled: root.scroll-range > 0px && root.thumb-travel > 0px;
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                self.grab-y = self.mouse-y >= thumb.y && self.mouse-y <= thumb.y + thumb.height
+                   ? self.mouse-y - thumb.y : thumb.height / 2;
+                root.drag-started();
+                root.scroll-thumb(self.mouse-y);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.scroll-thumb(self.mouse-y);
+            }
+        }
+        scroll-event(event) => {
+            root.scroll-to(clamp(root.scroll-position - event.delta-y, 0px, root.scroll-range));
+            accept
+        }
+    }
+}
+
 component RightRail inherits Rectangle {
     in property <int> cur-page;
     in property <int> total;
+    in property <int> tab-index;
     in property <int> zoom-pct;
+    private property <string> page-label: root.total > 0 ? "\{clamp(root.cur-page, 1, root.total)}" : "";
+    changed page-label => { if (!pe.has-focus) { pe.text = root.page-label; } }
+    changed tab-index => { pe.clear-focus(); }
+    changed total => { pe.clear-focus(); }
     callback goto(int);
     callback prev();
     callback next();
@@ -243,13 +307,18 @@ component RightRail inherits Rectangle {
             border-width: 1px;
             border-color: pe.has-focus ? Theme.accent : Theme.border2;
             pe := TextInput {
-                text: root.cur-page;
+                text: root.page-label;
+                accessible-label: "Текущая страница";
                 color: Theme.text;
                 horizontal-alignment: center;
                 vertical-alignment: center;
                 input-type: number;
                 font-size: 13px;
-                accepted => { root.goto(self.text.to-float()); self.clear-focus(); }
+                changed has-focus => { if (!self.has-focus) { self.text = root.page-label; } }
+                accepted => {
+                    if (self.text != "") { root.goto(self.text.to-float()); }
+                    self.clear-focus();
+                }
             }
         }
         Text { text: root.total; color: Theme.text2; horizontal-alignment: center; font-size: 12px; }
@@ -283,6 +352,20 @@ export component AppWindow inherits Window {
     in property <string> version;
     in property <[TabInfo]> tabs;
     in-out property <int> current-tab: -1;
+    private property <length> tab-width: 260px;
+    private property <length> tab-gap: 2px;
+    private property <length> tabs-width: max(0px, tabs.length * (tab-width + tab-gap) - tab-gap);
+    out property <int> tab-capacity: tab-strip.visible-width <= 0px ? 0
+        : max(1, floor((tab-strip.visible-width + tab-gap) / (tab-width + tab-gap)));
+    function reveal-current-tab() {
+        if (root.current-tab < 0 || tab-strip.visible-width <= 0px) { return; }
+        let left = root.current-tab * (root.tab-width + root.tab-gap);
+        let right = left + root.tab-width;
+        let scroll = -tab-strip.content-x;
+        tab-strip.content-x = -clamp(min(left, max(scroll, right - tab-strip.visible-width)),
+            0px, max(0px, root.tabs-width - tab-strip.visible-width));
+    }
+    changed current-tab => { root.reveal-current-tab(); }
     in property <[RecentItem]> recent;
     in property <[PageView]> pages;
     in property <length> content-w;
@@ -294,6 +377,8 @@ export component AppWindow inherits Window {
     in-out property <length> view-x <=> flick.viewport-x;
     in-out property <length> view-y <=> flick.viewport-y;
     out property <length> view-w: flick.width;
+    out property <length> view-left: flick.absolute-position.x;
+    out property <length> view-top: flick.absolute-position.y;
     out property <length> view-h: flick.height;
 
     callback open-file();
@@ -346,9 +431,10 @@ export component AppWindow inherits Window {
     callback edit-paste(int, int);
     callback edit-prekey(int, int, string);
     in property <int> edit-cursor;
+    in property <int> edit-anchor;
     in property <int> edit-cursor-gen;
     changed edit-gen => { ed.focus(); }
-    changed edit-cursor-gen => { ed.set-selection-offsets(root.edit-cursor, root.edit-cursor); ed.focus(); }
+    changed edit-cursor-gen => { ed.focus(); ed.set-selection-offsets(root.edit-anchor, root.edit-cursor); }
 
     // меню
     in-out property <bool> menu-visible;
@@ -385,6 +471,7 @@ export component AppWindow inherits Window {
     in-out property <bool> set-remove-one;
     in-out property <bool> set-remove-ones-open;
     in-out property <bool> set-auto-size;
+    in-out property <bool> set-close-overflow-tabs;
     in-out property <string> set-pct;
     in-out property <string> set-quote-size;
     in-out property <string> set-quote-font;
@@ -442,7 +529,7 @@ export component AppWindow inherits Window {
         VerticalLayout {
             // ---------------------------------------------------------------- шапка
             Rectangle {
-                height: 38px;
+                height: 52px;
                 background: Theme.bar;
                 Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
                 HorizontalLayout {
@@ -451,10 +538,20 @@ export component AppWindow inherits Window {
                     IconButton { icon: @image-url("icons/menu.svg"); tip: "Меню"; y: 4px; clicked => { root.action("app.menu"); } }
                     IconButton { icon: @image-url("icons/home.svg"); tip: "Главная"; y: 4px; clicked => { root.show-home(); } }
                     IconButton { icon: @image-url("icons/open.svg"); tip: "Открыть… (Ctrl+O)"; y: 4px; clicked => { root.open-file(); } }
-                    HorizontalLayout {
-                        padding-top: 5px;
-                        spacing: 2px;
+                    tab-strip := ScrollView {
+                        min-width: 0px;
+                        min-height: 0px;
+                        horizontal-stretch: 1;
+                        vertical-scrollbar-policy: always-off;
+                        horizontal-scrollbar-policy: root.tabs-width > self.width ? always-on : always-off;
+                        content-width: max(self.visible-width, root.tabs-width);
+                        content-height: self.visible-height;
+                        changed visible-width => { root.reveal-current-tab(); }
+                        changed content-width => { root.reveal-current-tab(); }
                         for t[i] in root.tabs : Tab {
+                            x: i * (root.tab-width + root.tab-gap);
+                            y: 5px;
+                            width: root.tab-width;
                             title: t.title;
                             modified: t.modified;
                             selected: i == root.current-tab;
@@ -462,7 +559,6 @@ export component AppWindow inherits Window {
                             close => { root.tab-close(i); }
                         }
                     }
-                    Rectangle { horizontal-stretch: 1; }
                 }
             }
             ModeBar {
@@ -689,13 +785,20 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                    PageScrollbar {
+                        content-height: root.content-h;
+                        scroll-position: -root.view-y;
+                        scroll-to(y) => { root.view-y = -y; }
+                        drag-started => { keys.focus(); }
+                    }
                     RightRail {
                         cur-page: root.cur-page;
                         total: root.total-pages;
+                        tab-index: root.current-tab;
                         zoom-pct: root.zoom-pct;
                         goto(n) => { root.goto(n); keys.focus(); }
-                        prev => { root.page-step(-1); }
-                        next => { root.page-step(1); }
+                        prev => { keys.focus(); root.page-step(-1); }
+                        next => { keys.focus(); root.page-step(1); }
                         fit-width => { root.fit-width(); }
                         fit-page => { root.fit-page(); }
                         zoom-in => { root.zoom-step(1); }
@@ -906,6 +1009,7 @@ export component AppWindow inherits Window {
                     spacing: 8px;
                     Text { text: "Настройки"; font-size: 18px; font-weight: 700; color: Theme.text; }
                     CheckBox { text: "Светлая тема"; checked <=> root.set-light; }
+                    CheckBox { text: "Закрывать лишние вкладки при открытии PDF"; checked <=> root.set-close-overflow-tabs; }
                     CheckBox { text: "Подстраивать размер текста под ширину страницы"; checked <=> root.set-auto-size; }
                     HorizontalLayout { spacing: 8px; Text { text: "Авторазмер, % ширины страницы:"; color: Theme.text; vertical-alignment: center; } LineEdit { text <=> root.set-pct; width: 80px; } }
                     CheckBox { text: "Ставить случайную цитату при вставке бланка"; checked <=> root.set-auto-quote; }

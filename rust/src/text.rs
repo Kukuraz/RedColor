@@ -144,6 +144,19 @@ mod compatibility_tests {
         text.sync_plain_edit("А\u{fffc}текстB\u{fffc}");
         assert_eq!(text.blocks[0].runs.iter().filter_map(|r| if let Run::F(k, _) = r {Some(k.as_str())} else {None}).collect::<Vec<_>>(), vec!["one", "two"]);
     }
+
+    #[test]
+    fn moving_and_narrowing_rich_text_preserves_formulas() {
+        use crate::items::{Item, p};
+        let mut item = Item::Text(sample_text());
+        item.translate(20.0, 15.0);
+        let moved = item.clone();
+        item.drag_handle(&moved, "r", p(80.0, 15.0), false);
+        let text = item.as_text().unwrap();
+        assert_eq!((text.x, text.y, text.w), (20.0, 15.0, 60.0));
+        assert_eq!(text.blocks, sample_text().blocks);
+        assert_eq!(text.formulas, sample_text().formulas);
+    }
 }
 
 fn default_font() -> String {

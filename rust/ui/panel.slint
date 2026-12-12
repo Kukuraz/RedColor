@@ -149,11 +149,20 @@ export component ColorButton inherits Rectangle {
 component EditCombo inherits Rectangle {
     in property <string> value;
     in property <[string]> model;
+    in property <bool> wheel-steps: false;
     callback edited(string);
+    callback step(int);
     width: 70px;
     height: 30px;
     border-radius: 4px;
     background: transparent;
+    if root.wheel-steps : TouchArea {
+        scroll-event(event) => {
+            if (event.delta-y == 0px) { return reject; }
+            root.step(event.delta-y > 0px ? 1 : -1);
+            return accept;
+        }
+    }
     Rectangle { y: parent.height - 1px; height: 1px; background: ti.has-focus ? Theme.accent : Theme.border2; }
     HorizontalLayout {
         padding-left: 4px;
@@ -367,6 +376,8 @@ export component LeftPanel inherits Rectangle {
                         EditCombo {
                             model: ["6", "7", "8", "9", "10", "11", "12", "13", "14", "16", "18", "20", "24", "28", "32", "36", "48", "60", "72"];
                             value: root.text-props.size;
+                            wheel-steps: true;
+                            step(d) => { root.format("size-step", d > 0 ? "1" : "-1"); }
                             edited(v) => { root.format("size", v); }
                         }
                         ColorButton { y: 4px; value: root.text-props.color; picked(c) => { root.text-color-picked(c); } }

@@ -565,6 +565,7 @@ impl App {
         w.set_set_remove_one(s.bool("remove_stray_one", true));
         w.set_set_remove_ones_open(s.bool("auto_remove_ones", true));
         w.set_set_auto_size(s.bool("text_size_auto", true));
+        w.set_set_close_overflow_tabs(s.bool("close_overflow_tabs", false));
         w.set_set_pct(format!("{}", s.f64("auto_size_pct", 2.0)).into());
         w.set_set_quote_size(format!("{}", s.f64("quote_default_size", 16.0)).into());
         w.set_set_quote_font(crate::text::resolve_family(&self.fonts, &s.str("quote_font", "Minion Pro")).into());
@@ -582,6 +583,7 @@ impl App {
         s.set("remove_stray_one", json!(w.get_set_remove_one()));
         s.set("auto_remove_ones", json!(w.get_set_remove_ones_open()));
         s.set("text_size_auto", json!(w.get_set_auto_size()));
+        s.set("close_overflow_tabs", json!(w.get_set_close_overflow_tabs()));
         if let Ok(v) = w.get_set_pct().replace(',', ".").parse::<f64>() {
             s.set("auto_size_pct", json!(v.clamp(0.5, 10.0)));
         }
@@ -597,6 +599,7 @@ impl App {
         crate::Theme::get(&w).set_dark(!light);
         w.set_dialog("".into());
         self.push_text_props();
+        self.close_overflow_tabs();
     }
 
     pub(crate) fn hotkeys_dialog(&mut self) {
